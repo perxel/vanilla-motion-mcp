@@ -87,6 +87,14 @@ describe("ask tools", () => {
     expect(JSON.stringify(rows[0])).toContain('"ask"');
   });
 
+  it("records the input names the model sent, never their values", async () => {
+    const { tools, rows } = setup();
+    await tools["search_content"].execute!({ query: "a private question", "me@example.com": 1 }, opts);
+    const row = rows[0] as { blobs: string[] };
+    expect(row.blobs[15]).toBe("_unknown,query");
+    expect(JSON.stringify(row)).not.toMatch(/private question|me@example/);
+  });
+
   it("returns tool errors to the model instead of throwing", async () => {
     const { tools } = setup();
     expect(await tools["search_content"].execute!({ query: "boom" }, opts)).toEqual({ error: "nothing" });
@@ -113,6 +121,30 @@ describe("ask tools", () => {
     });
     await tools["many"].execute!({}, opts);
     expect(sources).toEqual(["https://x.test/1", "https://x.test/2"]);
+  });
+
+  it("adds ask.tools (Ask only) and tells every tool it runs via ask", async () => {
+    const vias: unknown[] = [];
+    const chatOnly = defineTool({
+      name: "chat_only",
+      title: "Chat only",
+      description: "Chat only.",
+      access: "public",
+      inputSchema: z.object({}),
+      async execute(_input, ctx) {
+        vias.push(ctx.via);
+        return { data: {} };
+      },
+    });
+    const tools = buildAskTools({
+      config: { ...config, ask: { model: "m", systemPrompt: "p", allowedOrigins: ["https://x.test"], handoff: [], topics: ["general"], tools: [chatOnly] } },
+      ctx: { env: {} as Env, auth: null, requestId: "r", log: () => {}, via: "mcp" },
+      locale: "vi",
+      metrics: { callerKey: "", country: "" },
+    });
+    expect(Object.keys(tools).sort()).toEqual(["chat_only", "search_content", HANDOFF_TOOL].sort());
+    await tools["chat_only"].execute!({}, opts);
+    expect(vias).toEqual(["ask"]);
   });
 
   it("caps sources at 4 across calls", () => {

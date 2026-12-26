@@ -1,4 +1,3 @@
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
   createUIMessageStream,
   createUIMessageStreamResponse,
@@ -16,13 +15,15 @@ import { vietnamDate } from "../core/date.js";
 import type { Env } from "../core/env.js";
 import type { AskTurnRow } from "../core/metrics.js";
 import type { ToolContext } from "../core/tool.js";
-import { ASK_DEFAULTS, askLimits, type AskConfig, type AskLocale } from "./config.js";
+import { ASK_CONTEXT_MAX_BYTES, ASK_DEFAULTS, askLimits, type AskConfig, type AskLocale } from "./config.js";
 import { allowedOrigin, preflight, withCors } from "./cors.js";
+import { trafficFor } from "../core/request-facts.js";
 import { cloudflareAskLogger, type AskLogger } from "./logger.js";
 import { askInstructions, summaryInstructions } from "./prompt.js";
 import { redact } from "./redact.js";
-import { issueSession, verifySession } from "./session.js";
-import { addCost, getConversation, getMessages, loadTurnState, markLeadSent, todayCostUsd } from "./store.js";
+import { askModel, askProviderOptions, hasProviderKey, openRouterModel, providerKeyName, stepsCost } from "./model.js";
+import { issueSession, issueVisitor, verifySession, verifyVisitor } from "./session.js";
+import { addCost, countQuestion, getConversation, getMessages, loadTurnState, markLeadSent, todayCostUsd } from "./store.js";
 import { buildAskTools, HANDOFF_TOOL, UI_TOOLS, type AskToolRun } from "./tools.js";
 import { verifyTurnstile } from "./turnstile.js";
 
@@ -30,7 +31,7 @@ import { verifyTurnstile } from "./turnstile.js";
  * `/ask` and its sub-routes, mounted by `createWorker` only when `config.ask` is set.
  * Checks are judged in this order (contract in the kit README, "Ask"):
  * origin → method/size → session or Turnstile → per-IP rate limit → conversation
- * caps → daily budget → model call. Turnstile, the limiter and the D1 reads run
+ * caps → daily budget → daily question limit → model call. Turnstile, the limiter and the D1 reads run
  * together; only origin and body come first. Only the last user message is taken from the
  * request; history comes from D1, so a client cannot inject assistant turns.
  */
@@ -43,6 +44,7 @@ export type AskErrorCode =
   | "rate_limited"
   | "conversation_limit"
   | "budget"
+  | "quota"
   | "upstream";
 
 const STATUS: Record<AskErrorCode, number> = {
@@ -53,6 +55,7 @@ const STATUS: Record<AskErrorCode, number> = {
   rate_limited: 429,
   conversation_limit: 429,
   budget: 503,
+  quota: 429,
   upstream: 502,
 };
 
@@ -62,26 +65,18 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SUMMARY_GAP_MS = 5 * 60 * 1000;
 const BUDGET_CACHE_MS = 60 * 1000;
 
+export { openRouterModel };
+
 export interface AskDeps {
-  /** The model for an OpenRouter id; tests pass a mock. */
+  /** The model for an id on the configured provider; tests pass a mock. */
   modelFor?: (id: string, ask: AskConfig, env: Env) => LanguageModel;
   fetcher?: typeof fetch;
   now?: () => number;
   logger?: AskLogger;
 }
 
-/** OpenRouter with the plan's settings: no providers that store prompts, cost in usage, fallbacks. */
-export function openRouterModel(id: string, ask: AskConfig, env: Env): LanguageModel {
-  const openrouter = createOpenRouter({ apiKey: env.OPENROUTER_API_KEY as string });
-  return openrouter(id, {
-    ...(ask.fallbackModels?.length ? { models: ask.fallbackModels } : {}),
-    usage: { include: true },
-    provider: { data_collection: "deny" },
-  });
-}
-
-function errorResponse(code: AskErrorCode, origin: string | null, extra?: HeadersInit): Response {
-  const res = Response.json({ code }, { status: STATUS[code], headers: extra });
+function errorResponse(code: AskErrorCode, origin: string | null, extra?: HeadersInit, fields?: Record<string, unknown>): Response {
+  const res = Response.json({ code, ...fields }, { status: STATUS[code], headers: extra });
   return origin ? withCors(res, origin) : res;
 }
 
@@ -119,6 +114,8 @@ interface AskBody {
   locale: AskLocale;
   page: string;
   turnstileToken?: string;
+  /** The raw `context` object, kept only when it is a plain object of at most `ASK_CONTEXT_MAX_BYTES` as JSON. */
+  context?: Record<string, unknown>;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -161,22 +158,53 @@ function parseAskBody(raw: unknown, maxInputChars: number): AskBody | null {
   if (locale !== "vi" && locale !== "en") return null;
   const text = lastUserText(raw["messages"]);
   if (!text || text.length > maxInputChars) return null;
+  const context = rawContext(raw["context"]);
   return {
     id: id.toLowerCase(),
     text,
     locale,
     page: typeof page === "string" ? page.slice(0, 300) : "",
     ...(typeof turnstileToken === "string" ? { turnstileToken } : {}),
+    ...(context ? { context } : {}),
   };
 }
 
-function stepCost(steps: readonly { providerMetadata?: unknown }[]): number {
-  let usd = 0;
-  for (const s of steps) {
-    const cost = (s.providerMetadata as { openrouter?: { usage?: { cost?: unknown } } } | undefined)?.openrouter?.usage?.cost;
-    if (typeof cost === "number" && Number.isFinite(cost)) usd += cost;
+/** The request's `context` when it is a plain object of at most `ASK_CONTEXT_MAX_BYTES` as JSON (UTF-8), else null. Never a 400. */
+export function rawContext(v: unknown): Record<string, unknown> | null {
+  if (!isRecord(v)) return null;
+  const json = JSON.stringify(v);
+  return new TextEncoder().encode(json).length <= ASK_CONTEXT_MAX_BYTES ? v : null;
+}
+
+export interface TurnContext {
+  /** Instruction text for the model. */
+  text: string;
+  /** JSON of the parsed value, when `ask.context.store` is set. */
+  stored: string | null;
+}
+
+/**
+ * This turn's context from `ask.context`: parse the raw value, then build its instruction
+ * text. A missing config or value, null from `parse`, or an error anywhere means no context.
+ */
+export async function resolveTurnContext(
+  ask: AskConfig,
+  raw: Record<string, unknown> | undefined,
+  locale: AskLocale,
+  toolCtx: ToolContext,
+  log: (event: string, fields?: Record<string, unknown>) => void,
+): Promise<TurnContext | null> {
+  if (!ask.context || !raw) return null;
+  try {
+    const value = await ask.context.parse(raw, toolCtx);
+    if (value === null || value === undefined) return null;
+    const text = ask.context.instructions(value, locale);
+    if (typeof text !== "string" || !text.trim()) return null;
+    return { text, stored: ask.context.store ? JSON.stringify(value) : null };
+  } catch (err) {
+    log("ask.context_error", { message: err instanceof Error ? err.message : String(err) });
+    return null;
   }
-  return usd;
 }
 
 interface StepPerf {
@@ -238,9 +266,11 @@ export async function handleAsk(
   if (!origin) return errorResponse("origin", null, { vary: "Origin" });
 
   const callerKey = (await ipCallerKey(env.IP_HASH_SALT, ip).catch(() => null)) ?? "";
-  const refuse = (code: AskErrorCode, headers?: HeadersInit): Response => {
+  const traffic = await trafficFor(config, env, request).catch(() => "external" as const);
+  const refuse = (code: AskErrorCode, headers?: HeadersInit, fields?: Record<string, unknown>): Response => {
     const row: AskTurnRow = {
       callerKey,
+      traffic,
       slug: config.slug,
       status: code === "rate_limited" ? "rate_limited" : "error",
       code,
@@ -252,7 +282,7 @@ export async function handleAsk(
     };
     logger.refusal(row);
     log("ask.refused", { path, code });
-    return errorResponse(code, origin, headers);
+    return errorResponse(code, origin, headers, fields);
   };
 
   // 2. Method and size.
@@ -322,18 +352,44 @@ export async function handleAsk(
 
   // 6. Daily budget.
   if (spent >= limits.dailyBudgetUsd) return refuse("budget");
-  if (!env.OPENROUTER_API_KEY && !deps.modelFor) {
-    log("ask.misconfigured", { missing: "OPENROUTER_API_KEY" });
+  if (!hasProviderKey(ask, env) && !deps.modelFor) {
+    log("ask.misconfigured", { missing: providerKeyName(ask) });
     return refuse("upstream");
   }
 
-  // 7. The model call.
+  // 7. Daily question limit, per visitor and per IP. The visitor id comes from the
+  // signed `x-ask-visitor` header; a missing or forged one gets a fresh id (the turn has
+  // passed Turnstile or carries a session). Counted here, after every other check, so a
+  // refused request doesn't use up a question; a failed model call still counts.
+  let visitorId = await verifyVisitor(secret, request.headers.get("x-ask-visitor"));
+  const visitorToken = visitorId ? request.headers.get("x-ask-visitor")! : await issueVisitor(secret);
+  visitorId ??= visitorToken.slice(0, visitorToken.indexOf("."));
+  const quotaHeaders: Record<string, string> = { "x-ask-visitor": visitorToken };
+  const checks: { scope: "visitor" | "ip"; subject: string; limit: number }[] = [];
+  if (limits.questionsPerVisitorPerDay !== null) {
+    checks.push({ scope: "visitor", subject: `v:${visitorId}`, limit: limits.questionsPerVisitorPerDay });
+  }
+  if (limits.questionsPerIpPerDay !== null && callerKey) {
+    checks.push({ scope: "ip", subject: `ip:${callerKey}`, limit: limits.questionsPerIpPerDay });
+  }
+  if (checks.length > 0) {
+    const counts = await countQuestion(db, day, checks.map((c) => c.subject));
+    const over = checks.find((c, i) => counts[i]! > c.limit);
+    if (over) {
+      const retryAfter = String(Math.max(1, Math.ceil((vietnamDayStart(now()) + 86_400_000 - now()) / 1000)));
+      return refuse("quota", { ...quotaHeaders, "Retry-After": retryAfter }, { scope: over.scope, limit: over.limit });
+    }
+    quotaHeaders["x-ask-remaining"] = String(Math.min(...checks.map((c, i) => c.limit - counts[i]!)));
+  }
+
+  // 8. The model call.
   const history: ModelMessage[] = existing ? state.messages.map((m) => ({ role: m.role, content: m.text }) as ModelMessage) : [];
-  const model = (deps.modelFor ?? openRouterModel)(ask.model, ask, env);
+  const model = (deps.modelFor ?? askModel)(ask.model, ask, env);
   const runs: AskToolRun[] = [];
   const cited: string[] = [];
-  const toolCtx: ToolContext = { env, auth: null, requestId: crypto.randomUUID(), log };
+  const toolCtx: ToolContext = { env, auth: null, requestId: crypto.randomUUID(), log, via: "ask" };
   const userText = body.text;
+  const turnContext = await resolveTurnContext(ask, body.context, body.locale, toolCtx, log);
   const preModelMs = now() - t0;
   let firstTextMs = -1;
 
@@ -343,6 +399,7 @@ export async function handleAsk(
     log("ask.upstream_error", { message: err instanceof Error ? err.message : String(err) });
     logger.refusal({
       callerKey,
+      traffic,
       slug: config.slug,
       status: "error",
       code: "upstream",
@@ -361,7 +418,7 @@ export async function handleAsk(
         config,
         ctx: toolCtx,
         locale: body.locale,
-        metrics: { callerKey, country },
+        metrics: { callerKey, country, traffic },
         onSource: (s) => {
           cited.push(s.url);
           writer.write({ type: "source-url", sourceId: s.url, url: s.url, title: s.title });
@@ -372,7 +429,8 @@ export async function handleAsk(
       });
       const result = streamText({
         model,
-        instructions: askInstructions(ask, body.locale),
+        instructions: askInstructions(ask, body.locale, body.page, turnContext?.text),
+        ...(askProviderOptions(ask) ? { providerOptions: askProviderOptions(ask) } : {}),
         messages: [...history, { role: "user", content: userText }],
         tools,
         stopWhen: isStepCount(limits.maxToolSteps),
@@ -382,7 +440,7 @@ export async function handleAsk(
           if (firstTextMs < 0 && chunk.type === "text-delta") firstTextMs = now() - t0;
         },
         onEnd: (event) => {
-          const costUsd = stepCost(event.steps);
+          const costUsd = stepsCost(ask, ask.model, event.steps);
           const timing = stepTiming(event.steps as readonly StepPerf[]);
           const latencyMs = now() - t0;
           noteSpend(costUsd);
@@ -395,6 +453,7 @@ export async function handleAsk(
             logger.turn(
               {
                 callerKey,
+                traffic,
                 slug: config.slug,
                 status: "ok",
                 code: "",
@@ -424,6 +483,7 @@ export async function handleAsk(
                 tokensOut,
                 costUsd,
                 cited,
+                context: turnContext?.stored ?? null,
               },
               handoff,
             ),
@@ -436,7 +496,7 @@ export async function handleAsk(
   });
 
   const token = await issueSession(secret, body.id, now(), (ask.sessionHours ?? ASK_DEFAULTS.sessionHours) * 3_600_000);
-  return withCors(createUIMessageStreamResponse({ stream, headers: { "x-ask-session": token } }), origin);
+  return withCors(createUIMessageStreamResponse({ stream, headers: { "x-ask-session": token, ...quotaHeaders } }), origin);
 }
 
 interface SideCtx {
@@ -478,7 +538,7 @@ async function handleSideRoute(
   const last = lastSummary.get(id);
   if (last !== undefined && now() - last < SUMMARY_GAP_MS) return refuse("rate_limited", { "Retry-After": "300" });
   if ((await spentToday(db, now())) >= askLimits(ask).dailyBudgetUsd) return refuse("budget");
-  if (!env.OPENROUTER_API_KEY && !deps.modelFor) return refuse("upstream");
+  if (!hasProviderKey(ask, env) && !deps.modelFor) return refuse("upstream");
   lastSummary.set(id, now());
 
   const messages = await getMessages(db, id);
@@ -486,13 +546,14 @@ async function handleSideRoute(
   const transcript = messages.map((m) => `${m.role === "user" ? "Visitor" : "Assistant"}: ${m.text}`).join("\n");
   try {
     const result = await generateText({
-      model: (deps.modelFor ?? openRouterModel)(ask.summaryModel ?? ask.model, ask, env),
+      model: (deps.modelFor ?? askModel)(ask.summaryModel ?? ask.model, ask, env),
       instructions: summaryInstructions(locale),
+      ...(askProviderOptions(ask) ? { providerOptions: askProviderOptions(ask) } : {}),
       prompt: transcript,
       maxOutputTokens: 200,
       maxRetries: 1,
     });
-    const costUsd = stepCost(result.steps);
+    const costUsd = stepsCost(ask, ask.summaryModel ?? ask.model, result.steps);
     noteSpend(costUsd);
     await addCost(db, id, costUsd).catch(() => undefined);
     return withCors(Response.json({ summary: result.text.trim() }), origin);

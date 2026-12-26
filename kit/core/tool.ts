@@ -8,10 +8,12 @@ export interface ToolContext {
   auth: { userId: string; email?: string; scopes: string[] } | null; // null for anonymous
   requestId: string;
   log: (event: string, fields?: Record<string, unknown>) => void; // structured, no PII, no args
+  /** Who is calling: "mcp" (a client on /mcp) or "ask" (the site's own chat). Lets a tool keep fields off the public MCP. */
+  via?: "mcp" | "ask";
 }
 
 export interface ToolResult {
-  data: unknown; // becomes structuredContent + JSON text content
+  data: unknown; // becomes JSON text content, and structuredContent too when the tool has an outputSchema
   count?: number; // items returned, for metrics doubles[1]; omit when not a list
 }
 
@@ -37,9 +39,12 @@ export type ToolErrorCode = "not_found" | "bad_input" | "upstream" | "unavailabl
 /** A tool failure with a stable code for metrics. Anything else thrown becomes "internal". */
 export class ToolError extends Error {
   readonly code: ToolErrorCode | "internal";
-  constructor(code: ToolErrorCode | "internal", message: string) {
+  /** For `bad_input`: which of the tool's inputs were wrong (names, for metrics). */
+  readonly inputs: string[];
+  constructor(code: ToolErrorCode | "internal", message: string, options?: { inputs?: string[] }) {
     super(message);
     this.name = "ToolError";
     this.code = code;
+    this.inputs = options?.inputs ?? [];
   }
 }

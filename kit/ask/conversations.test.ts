@@ -1,10 +1,9 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { McpConfig } from "../core/config.js";
 import type { Env } from "../core/env.js";
 import { handleConversations, isConversationsPath } from "./conversations.js";
 import { appendTurn, getConversation } from "./store.js";
-import { FakeD1 } from "./testing/fake-d1.js";
+import { askSchema, FakeD1 } from "./testing/fake-d1.js";
 
 const ID = "6b0e6f0e-8a2b-4c47-9d0a-7d3b1d2c9f10";
 const NOW = 1_800_000_000_000;
@@ -20,7 +19,7 @@ const config: McpConfig = {
 };
 
 async function db() {
-  const d = new FakeD1(readFileSync("kit/ask/migrations/0001_init.sql", "utf8")) as unknown as D1Database;
+  const d = new FakeD1(askSchema()) as unknown as D1Database;
   await appendTurn(d, {
     id: ID, now: NOW - 1000, locale: "vi", page: "/", country: "VN", callerKey: "ip:x", model: "m",
     user: "<script>alert(1)</script> giá?", assistant: "Từ 20.000.000đ.", tools: [{ name: "search_content" }],
@@ -68,6 +67,18 @@ describe("ask conversations page", () => {
     expect(html).toContain("&lt;script&gt;");
     expect(html).not.toContain("<script>alert");
     expect(html).toContain("https://example.com/a");
+  });
+
+  it("shows a visitor message's stored context, escaped", async () => {
+    const d = await db();
+    await appendTurn(d, {
+      id: ID, now: NOW - 500, locale: "vi", page: "/", country: "VN", callerKey: "ip:x", model: "m",
+      user: "thẻ nào?", assistant: "Thẻ A.", tools: [], tokensIn: 1, tokensOut: 1, costUsd: 0, cited: [],
+      context: JSON.stringify({ wallet: [{ id: "<b>a</b>" }] }),
+    });
+    const html = await (await handleConversations(local(`/dash/conversations/${ID}`), { ASK_DB: d } as unknown as Env, config, "/dash", NOW)).text();
+    expect(html).toContain("Context: {&quot;wallet&quot;:[{&quot;id&quot;:&quot;&lt;b&gt;a&lt;/b&gt;&quot;}]}");
+    expect(html.match(/Context: /g)).toHaveLength(1); // only the turn that had one
   });
 
   it("refuses cross-site POSTs in production", async () => {

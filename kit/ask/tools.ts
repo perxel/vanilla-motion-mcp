@@ -1,7 +1,8 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import type { McpConfig } from "../core/config.js";
-import { recordToolCall } from "../core/metrics.js";
+import { inputNames, schemaNames } from "../core/request-facts.js";
+import { recordToolCall, type RowExtras } from "../core/metrics.js";
 import { ToolError, type ToolContext, type ToolDef } from "../core/tool.js";
 import type { AskAction, AskLocale } from "./config.js";
 
@@ -33,7 +34,7 @@ export interface AskToolsOptions {
   ctx: ToolContext;
   locale: AskLocale;
   /** Facts for the per-call metrics row. */
-  metrics: { callerKey: string; country: string };
+  metrics: { callerKey: string; country: string } & RowExtras;
   /** Called once per new source (deduplicated by url, at most MAX_SOURCES). */
   onSource?: (source: AskSource) => void;
   /** Called after every tool run, the handoff included. */
@@ -109,9 +110,9 @@ function slugIn(data: unknown): string | undefined {
   return undefined;
 }
 
-/** Tools offered to Ask: the config's public tools only. Visitors are anonymous. */
+/** Tools offered to Ask: the config's public tools plus `ask.tools` (Ask only). Visitors are anonymous. */
 export function askToolDefs(config: McpConfig): ToolDef[] {
-  return config.tools.filter((t) => t.access === "public");
+  return [...config.tools.filter((t) => t.access === "public"), ...(config.ask?.tools ?? [])];
 }
 
 /**
@@ -123,7 +124,7 @@ export function buildAskTools(opts: AskToolsOptions): ToolSet {
   const { config, ctx, locale, metrics, onSource, onTool, actions = [] } = opts;
   const said = opts.userText ?? "";
   const sourceUrls = new Set<string>();
-  const anonCtx: ToolContext = { ...ctx, auth: null };
+  const anonCtx: ToolContext = { ...ctx, auth: null, via: "ask" };
   const tools: ToolSet = {};
 
   for (const def of askToolDefs(config)) {
@@ -139,6 +140,7 @@ export function buildAskTools(opts: AskToolsOptions): ToolSet {
         let status: "ok" | "error" | "invalid_input" = "ok";
         let code = "";
         let count = -1;
+        let invalidInputs: string[] = [];
         try {
           const result = await def.execute(args, anonCtx);
           count = result.count ?? -1;
@@ -154,6 +156,7 @@ export function buildAskTools(opts: AskToolsOptions): ToolSet {
           if (err instanceof ToolError) {
             status = err.code === "bad_input" ? "invalid_input" : "error";
             code = err.code;
+            if (status === "invalid_input") invalidInputs = schemaNames(def, err.inputs);
             onTool?.({ name: def.name });
             return { error: err.message };
           }
@@ -164,7 +167,9 @@ export function buildAskTools(opts: AskToolsOptions): ToolSet {
           return { error: "Internal error" };
         } finally {
           recordToolCall(ctx.env, {
-            callerKey: metrics.callerKey,
+            ...metrics,
+            inputs: inputNames(def, input),
+            invalidInputs,
             slug: config.slug,
             tool: def.name,
             status,
@@ -172,7 +177,6 @@ export function buildAskTools(opts: AskToolsOptions): ToolSet {
             client: "ask",
             access: "public",
             auth: "anon",
-            country: metrics.country,
             era: "modern",
             latencyMs: Date.now() - t0,
             count,

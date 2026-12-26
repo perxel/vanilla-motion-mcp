@@ -15,16 +15,11 @@ import {
 import type { Env } from "./env.js";
 import { createWorker } from "./worker.js";
 import { validateQuery } from "../metrics-proxy/validate.js";
-import { FakeD1 } from "../ask/testing/fake-d1.js";
+import { askSchema, FakeD1 } from "../ask/testing/fake-d1.js";
 import { appendTurn, askTopicCounts, askOutcomeCounts } from "../ask/store.js";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const migrationsSql = readFileSync(join(__dirname, "../ask/migrations/0001_init.sql"), "utf-8");
+const migrationsSql = askSchema();
 
 const config = defineConfig({
   slug: "my-demo",
@@ -135,11 +130,66 @@ describe("dashQueries", () => {
     }
   });
 
-  it("excludes ask.turn rows from all panels", () => {
+  it("excludes ask.turn and tools.list rows from the tool-call panels", () => {
     const queries = dashQueries("mcp_my_demo", "7d");
     for (const [id, sql] of Object.entries(queries)) {
+      if (id === "connections") continue;
       expect(sql, id).toContain("blob2 != 'ask.turn'");
+      expect(sql, id).toContain("blob2 != 'tools.list'");
     }
+  });
+
+  it("counts connections from ok tools.list rows by client", () => {
+    const sql = dashQueries("mcp_my_demo", "7d").connections;
+    expect(sql).toContain("blob2 = 'tools.list' AND blob3 = 'ok'");
+    expect(sql).toContain("SELECT blob5 AS k");
+  });
+});
+
+describe("own traffic", () => {
+  const FILTER = "blob11 != 'internal' AND blob5 != 'internal'";
+
+  it("is filtered out of every query unless all traffic is asked for", () => {
+    for (const sql of Object.values({ ...dashQueries("mcp_my_demo", "7d"), ...askDashQueries("mcp_my_demo", "7d") })) {
+      expect(sql).toContain(FILTER);
+    }
+    const all = { ...dashQueries("mcp_my_demo", "7d", "all"), ...askDashQueries("mcp_my_demo", "7d", "all") };
+    for (const sql of Object.values(all)) {
+      expect(sql).not.toContain("internal");
+      expect(validateQuery(sql, "mcp_my_demo")).toEqual({ ok: true });
+    }
+  });
+
+  it("is shown with ?traffic=all, with a link each way, and the new panels add up per input", async () => {
+    const { binding, seen } = fakeProxy((sql) => {
+      if (sql.includes("blob12 AS k")) return Response.json({ data: [{ k: "<app>", calls: "3" }] });
+      if (sql.includes("blob16 AS inputs")) {
+        return Response.json({
+          data: [
+            { tool: "search", inputs: "limit,query", calls: "5" },
+            { tool: "search", inputs: "query", calls: "2" },
+          ],
+        });
+      }
+      if (sql.includes("blob17 AS wrong")) {
+        return Response.json({ data: [{ tool: "search", status: "invalid_input", code: "invalid_params", wrong: "limit,query", calls: "1" }] });
+      }
+      return Response.json({ data: [] });
+    });
+    const env = { METRICS_PROXY: binding, DASH_PROXY_KEY: "k" } as unknown as Env;
+    const hidden = await (await handleDash(local("/dash/?range=24h"), env, config, "/dash", noLog, NOW)).text();
+    expect(seen.every((s) => s.sql.includes(FILTER))).toBe(true);
+    expect(hidden).toContain('href="/dash/?range=24h&amp;traffic=all">Show own traffic');
+    expect(hidden).toContain("&lt;app&gt;");
+    expect(hidden).toContain('<td><code>query</code></td><td class="n">7</td>');
+    expect(hidden).toContain("<td>limit, query</td>");
+    expect(hidden).not.toContain("<script");
+
+    seen.length = 0;
+    const all = await (await handleDash(local("/dash/?range=24h&traffic=all"), env, config, "/dash", noLog, NOW)).text();
+    expect(seen.some((s) => s.sql.includes("internal"))).toBe(false);
+    expect(all).toContain('href="/dash/?range=24h">Hide own traffic');
+    expect(all).toContain('href="/dash/?range=7d&amp;traffic=all"');
   });
 });
 
@@ -308,7 +358,7 @@ describe("handleDash", () => {
     const res = await handleDash(local("/dash/?range=24h"), env, config, "/dash", noLog, NOW);
     expect(res.status).toBe(200);
     const html = await res.text();
-    expect(seen).toHaveLength(8);
+    expect(seen).toHaveLength(11);
     expect(seen.every((s) => s.auth === "Bearer k-123")).toBe(true);
     expect(seen.every((s) => s.sql.includes("FROM mcp_my_demo") && s.sql.includes("INTERVAL '24' HOUR"))).toBe(true);
     expect(html).toContain("120"); // calls tile

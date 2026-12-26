@@ -13,6 +13,13 @@ export interface Env {
   CONTENT_URL?: string;
   IP_HASH_SALT?: string;
   COOKIE_ENCRYPTION_KEY?: string;
+  /** Secret, optional: keys for programs, JSON of name to `{ sha256, scopes }` (kit/core/machine.ts). */
+  MACHINE_KEYS?: string;
+  /** Secret, optional: SHA-256 (hex) of the key that marks the operator's own calls (`X-Api-Key`). */
+  INTERNAL_KEY_SHA256?: string;
+  /** Var, optional: "full" (default) or "basic", which leaves the app name and version, protocol, trace id, input
+   * names and JSON-RPC code out of the metrics rows. */
+  METRICS_DETAIL?: string;
   ACCESS_CLIENT_ID?: string;
   ACCESS_CLIENT_SECRET?: string;
   ACCESS_TOKEN_URL?: string;
@@ -36,6 +43,8 @@ export interface Env {
   ASK_RATE_LIMITER?: RateLimit;
   /** Ask: OpenRouter key (secret). */
   OPENROUTER_API_KEY?: string;
+  /** Ask with `provider: "anthropic"`: Anthropic API key (secret). */
+  ANTHROPIC_API_KEY?: string;
   /** Ask: Turnstile widget secret. */
   TURNSTILE_SECRET?: string;
   /** Ask: HMAC key for session tokens (secret, random). */

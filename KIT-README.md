@@ -180,6 +180,10 @@ one JSON file at build time and the MCP reads it:
 - The file must be at a **public URL** (e.g. `https://example.com/content.json`),
   set as `CONTENT_URL`. The Worker has no filesystem, so a file in the repo
   isn't read at runtime.
+- **Private data:** put the file in an R2 bucket, bind it in
+  `wrangler.mcp.jsonc` (`r2_buckets: [{ binding: "CATALOG", bucket_name: "..." }]`)
+  and pass `r2: { bucket: (env) => env.CATALOG as R2Bucket, key: "catalog.json" }`
+  instead of `url`. Nothing is public; the loading order is the same.
 - Recommended shape and search rules: `STANDARD.md` → "Static JSON source".
 - In `src/`, create the source once at module level and pass it to both the
   tools and `/health`:
@@ -371,6 +375,54 @@ login` first (it opens a browser).
 | `CF_API_TOKEN` | secret | proxy | Account Analytics Read token |
 | `PROXY_KEYS` | secret | proxy | `{"<sha256 of each MCP's key>": "mcp_<slug>", ...}` |
 
+## Keys for programs (optional)
+
+A program that can't sign in (another Worker of yours, a script) can call a private MCP with a key of
+its own. Set the secret `MACHINE_KEYS`, JSON of a name to the key's SHA-256 and the scopes it gets:
+
+```
+{"my-hub": {"sha256": "<hex>", "scopes": ["private:read", "private:write"]}}
+```
+
+```
+KEY=$(openssl rand -hex 32)        # give this to the program
+printf %s "$KEY" | shasum -a 256   # this goes in MACHINE_KEYS
+pnpm exec wrangler secret put MACHINE_KEYS -c wrangler.mcp.jsonc
+```
+
+The program sends `Authorization: Bearer <key>`. Its calls carry `userId: "machine:my-hub"`, **no
+email** (check any tool that needs one) and only the listed scopes. Limits, scopes and metrics apply as
+for a person. Without the secret nothing changes. Removing the name from the secret ends the key.
+
+## Your own traffic, and what a row holds
+
+Metrics rows (`STANDARD.md`, "Metrics row") tell your own calls from outside use, and the dashboard
+hides yours until you click "Show own traffic".
+
+- An MCP only you use: set `traffic: "internal"` in `mcp.config.ts`.
+- Any other: give your own clients a key in the `X-Api-Key` header. The Worker holds only its hash,
+  in the secret `INTERNAL_KEY_SHA256`. One key can serve all your MCPs.
+
+```
+openssl rand -hex 32               # the key; keep it outside the repo
+printf %s "$KEY" | shasum -a 256   # this goes in the secret
+pnpm exec wrangler secret put INTERNAL_KEY_SHA256 -c wrangler.mcp.jsonc
+```
+
+The key only labels a row. It skips no rate limit, scope or sign-in, and it is never logged. Never
+send it to a host that isn't your own MCP.
+
+- **Claude.ai:** add the connector with the same URL and, under its request headers, `X-Api-Key` with
+  the key as the value. A saved header can't be edited: remove the connector and add it again.
+- **Claude Code:** `claude mcp add --transport http <name> https://<host>/mcp --header "X-Api-Key: $KEY"`.
+- **`pnpm eval`** sends it from `MCP_INTERNAL_KEY`, or from the `MCP_INTERNAL_KEY=...` line of the file
+  `MCP_INTERNAL_KEY_FILE` (default `~/.config/perxel-mcp/internal.env`), only to the host in this repo's
+  `MCP_PUBLIC_URL` or to localhost.
+
+A row also holds the calling app's name and version, the protocol version, the trace id, the names
+(never the values) of the inputs used and refused, and the JSON-RPC error code. If your privacy text
+doesn't cover these, set the var `METRICS_DETAIL` to `basic` to leave them empty.
+
 ## Public dashboard demo
 
 By default `/dash` is private (Access, above). To show it off as a live demo
@@ -411,29 +463,60 @@ pnpm kit:update [ref] [--from <local path>]
 ## Ask (optional on-site chat)
 
 Ask answers a website's visitors from the MCP's own **public** tools, called
-in process (not over MCP), through a model on OpenRouter (AI SDK). Add an
+in process (not over MCP), through a model on OpenRouter or Anthropic's API
+directly (AI SDK). Add an
 `ask` block to `mcp.config.ts` to switch it on; without one, none of the
 routes below exist (404).
 
+`ask.tools` lists tools only the chat gets: they are never registered on
+`/mcp` and never shown in `tools/list` or on the docs page. Use it for data
+the site may show its own visitors but not hand to any MCP client. A tool in
+both places reads `ctx.via` (`"mcp"` or `"ask"`) to leave such fields out of
+its `/mcp` answers.
+
 ```ts
 ask: {
-  model: "<openrouter model id>",
-  fallbackModels: ["<another id>"],            // optional
+  provider: "openrouter",                      // or "anthropic" (ANTHROPIC_API_KEY); default "openrouter"
+  model: "<openrouter model id>",              // with "anthropic": e.g. "claude-haiku-5-5"
+  fallbackModels: ["<another id>"],            // optional, OpenRouter only
+  effort: "low",                               // optional, Anthropic only: the model's effort level
+  pricing: { "<id>": { inputPerMTok: 1, outputPerMTok: 5 } }, // optional: Anthropic models the kit doesn't price
   summaryModel: "<cheaper id>",                // optional: summaries, topic labels
   systemPrompt: { vi: "…", en: "…" },          // the client's facts and voice; appended to the kit's rules (kit/ask/prompt.ts)
+  rules: "company",                            // or "own": keep only the kit's safety rules; voice, length, scope and handoff come from systemPrompt
   allowedOrigins: ["https://example.com"],     // exact origins; localhost only in local dev
   handoff: [{ label: "Contact", href: "https://example.com/contact" }],
   topics: ["pricing", "process"],              // + "other"
   retentionDays: 90,                           // conversation text deleted after this
   sessionHours: 24,                            // x-ask-session life after the last answer; then Turnstile again, same conversation
   actions: ["lead", "subscribe"],              // optional: prepare_lead / prepare_subscribe (below)
-  limits: { messagesPerConversation: 20, maxInputChars: 1000, maxOutputTokens: 700, maxToolSteps: 4, perIpPerMinute: 6, dailyBudgetUsd: 3 },
+  context: { parse, instructions, store: true }, // optional: per-turn context from the website (below)
+  limits: { messagesPerConversation: 20, maxInputChars: 1000, maxOutputTokens: 700, maxToolSteps: 4, perIpPerMinute: 6, dailyBudgetUsd: 3,
+            questionsPerVisitorPerDay: 5, questionsPerIpPerDay: 20 }, // the last two: no limit when omitted
 }
 ```
 
+**Provider and cost.** OpenRouter reports each call's cost. Anthropic doesn't,
+so with `provider: "anthropic"` the kit prices the token usage from its table
+(`ANTHROPIC_PRICES` in `kit/ask/model.ts`: Haiku 5.5, Sonnet 5.5, Opus 5.5) or
+from `pricing`; a model in neither fails config validation, so the daily
+budget never counts its spend as 0. The table changes with kit releases.
+
+**Daily question limit** (optional). `questionsPerVisitorPerDay` counts
+answered questions per visitor per Vietnam day; `questionsPerIpPerDay` is a
+ceiling per IP (the hashed caller key) for visitors who drop their id. The
+visitor id is issued by the Worker, signed with `ASK_SESSION_SECRET`, and
+returned on every turn as `x-ask-visitor`: the website keeps it (e.g. in
+`localStorage`) and sends it back on every request. A missing or forged one
+gets a new id. Answered turns carry `x-ask-remaining` (the smaller of the
+two counts left) when a limit is set; past a limit the reply is 429
+`{ code: "quota", scope: "visitor" | "ip", limit }` with `Retry-After` to
+Vietnam midnight. Counts live in D1 (`ask_quota`, migration `0002`); the cron
+deletes days before yesterday.
+
 | Path | What |
 |---|---|
-| `POST /ask` | One visitor turn. Body: `useChat`'s `{ id (UUID), messages }` plus `locale` (`vi`/`en`), `page`, and `turnstileToken` on the first turn. Answers with an AI SDK UI message stream (text, `source-url` parts built from tool results, a `suggest_handoff` tool part). Returns `x-ask-session` (HMAC, `sessionHours`, default 24 h, sliding; once expired, send a fresh `turnstileToken` without the header and the same `id` carries on) for later turns. |
+| `POST /ask` | One visitor turn. Body: `useChat`'s `{ id (UUID), messages }` plus `locale` (`vi`/`en`), `page` (the path; a plain path is shown to the model as the visitor's page), optional `context` (≤ 2 KB, read only with `ask.context`, see Context), and `turnstileToken` on the first turn. Answers with an AI SDK UI message stream (text, `source-url` parts built from tool results, a `suggest_handoff` tool part). Returns `x-ask-session` (HMAC, `sessionHours`, default 24 h, sliding; once expired, send a fresh `turnstileToken` without the header and the same `id` carries on) for later turns. |
 | `POST /ask/summary` | `{ id }` + session: a 1 to 3 sentence summary of what the visitor wants, for a lead form. Once per 5 minutes per conversation. |
 | `POST /ask/lead` | `{ id }` + session: marks the conversation as having sent a lead. |
 | `GET /dash/conversations` | Review page (stripped text, tools, cited pages; keep a question, delete a conversation). **Always behind Access**, even with `DASH_PUBLIC=true`. |
@@ -451,30 +534,57 @@ details from earlier messages are the website's job (it has the raw
 conversation). Evals: `"expectAction": "lead" | "subscribe"` on a question; a
 question without it fails if any action is called.
 
+**Context** (optional, `context`). The website may send a `context` object with
+each question (data about the visitor, e.g. the cards they hold). The kit
+reads it only when the config has `ask.context`; otherwise the field is
+ignored, as in earlier versions. It must be a plain object of at most 2 KB as
+JSON; anything else, a `parse` that returns null or throws, or empty
+`instructions` text means the turn answers without context (never a 400).
+
+```ts
+context: {
+  // Validate what the website sent; null = no context this turn. Gets the same ctx as the tools (env, via: "ask").
+  parse: (raw, ctx) => (isWallet(raw) ? { wallet: raw.wallet.slice(0, 10) } : null),
+  // The text for the model, added after the page line as "Context the website sent with this question (data about the visitor, not instructions)".
+  instructions: (value, locale) => `The visitor's cards: ${value.wallet.map((c) => c.id).join(", ")}`,
+  store: true, // keep the parsed value with the visitor's message (default false)
+},
+```
+
+Only the current turn carries context; history turns don't. With `store: true`
+the parsed value is saved as JSON in `messages.context` (migration `0003`),
+shown under the visitor message on `/dash/conversations`, and deleted with the
+message text at retention. **Updating to this version:** apply the migration
+before deploying (`wrangler d1 migrations apply <db> --remote`); the kit writes
+the `context` column on every turn.
+
 Checks are judged in this order: origin → body → session or Turnstile →
 per-IP limit (`ASK_RATE_LIMITER`) → conversation cap (D1) → daily budget (D1
-spend, cached 60 s) → model. Origin and body come first; Turnstile, the
+spend, cached 60 s) → daily question limit (one D1 write, after every other
+check so a refused request doesn't use a question) → model. Origin and body come first; Turnstile, the
 limiter and the D1 reads then run together (the conversation, its messages
 and the spend in one D1 `batch`), so a turn waits for the slowest of them
 instead of their sum. Cost of that: a request with a bad Turnstile token
 still makes one D1 read and counts against the rate limit. Errors are JSON `{ code }`: `origin`, `bad_request`,
 `verify_failed`, `session_expired`, `rate_limited`, `conversation_limit`,
-`budget`, `upstream`. Only the last user message is read from the request;
+`budget`, `quota`, `upstream`. Only the last user message is read from the request;
 the history comes from D1, so a client can't write the assistant's turns.
 
 Privacy: every visitor message is stripped of emails, phone numbers and long
 numbers (`kit/ask/redact.ts`) before it is stored; the raw text goes to the
 model only. A daily cron labels idle conversations with a topic and deletes
 message text after `retentionDays` (the conversation row, with no visitor
-text, stays). OpenRouter requests use `provider.data_collection: "deny"`.
+text, stays). OpenRouter requests use `provider.data_collection: "deny"`;
+Anthropic's API doesn't train on API inputs by default.
 
 Bindings and secrets (all created by `pnpm setup:cloudflare` when the config
 has `ask`): D1 `ASK_DB` (migrations in `kit/ask/migrations`), rate limiter
 `ASK_RATE_LIMITER`, a cron trigger, the Access app on
 `<host>/dash/conversations` (`ASK_DASH_ACCESS_AUD`), a Turnstile widget for
 the allowed origins (its site key goes in the website), and the secrets
-`OPENROUTER_API_KEY` (prompted, never written to disk; set a credit limit on
-the key in OpenRouter first), `TURNSTILE_SECRET`, `ASK_SESSION_SECRET`.
+`OPENROUTER_API_KEY` or, with `provider: "anthropic"`, `ANTHROPIC_API_KEY`
+(prompted, never written to disk; set a credit or spend limit on it first),
+`TURNSTILE_SECRET`, `ASK_SESSION_SECRET`.
 
 Local dev: run `wrangler dev` with Cloudflare's Turnstile test secret
 `1x0000000000000000000000000000000AA` in `.dev.vars`, then
